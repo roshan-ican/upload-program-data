@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -18,8 +19,13 @@ const (
 	CmdAck   byte = 0x06
 	CmdNack  byte = 0x15
 
-	MaxChunkSize   = 512
-	MaxPayloadSize = 2 + MaxChunkSize
+	MaxChunkSize    = 512
+	MaxPayloadSize  = 2 + MaxChunkSize
+	MaxFirmwareSize = 12 * 1024 * 1024 // 12 MB hard limit
+
+	HandshakeCmd     = "TCU\n"
+	HandshakeAck     = "TCU_OK"
+	HandshakeTimeout = 250 * time.Millisecond
 
 	PingTimeout    = 250 * time.Millisecond
 	StartTimeout   = 8 * time.Second
@@ -33,6 +39,8 @@ var (
 	ErrBadCRC          = errors.New("protocol: CRC mismatch")
 	ErrPayloadTooLarge = errors.New("protocol: payload exceeds maximum size")
 	ErrInvalidPayload  = errors.New("protocol: invalid payload length")
+	ErrFileTooLarge    = errors.New("protocol: firmware exceeds 12 MB maximum size")
+	ErrHandshakeFailed = errors.New("protocol: board did not reply TCU_OK")
 )
 
 type Frame struct {
@@ -43,6 +51,11 @@ type Frame struct {
 type FrameReader interface {
 	Read(p []byte) (int, error)
 	SetReadTimeout(t time.Duration) error
+}
+
+type FrameReadWriter interface {
+	FrameReader
+	Write(p []byte) (int, error)
 }
 
 func CRC16(data []byte) uint16 {
@@ -179,4 +192,40 @@ func readExact(r FrameReader, dst []byte, deadline time.Time) error {
 		}
 	}
 	return nil
+}
+
+// ProbeTCU sends "TCU\n" and waits until the board replies with "TCU_OK" before timeout.
+func ProbeTCU(rw FrameReadWriter, timeout time.Duration) error {
+	if _, err := rw.Write([]byte(HandshakeCmd)); err != nil {
+		return err
+	}
+
+	deadline := time.Now().Add(timeout)
+	var lineBuf []byte
+	var b [1]byte
+
+	for {
+		if err := readExact(rw, b[:], deadline); err != nil {
+			if len(lineBuf) > 0 && strings.TrimSpace(string(lineBuf)) == HandshakeAck {
+				return nil
+			}
+			return err
+		}
+
+		if b[0] == '\n' {
+			line := strings.TrimSpace(string(lineBuf))
+			lineBuf = lineBuf[:0]
+			if line == HandshakeAck {
+				return nil
+			}
+			continue
+		}
+
+		if len(lineBuf) < 64 {
+			lineBuf = append(lineBuf, b[0])
+		}
+		if strings.TrimSpace(string(lineBuf)) == HandshakeAck {
+			return nil
+		}
+	}
 }

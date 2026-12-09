@@ -174,3 +174,35 @@ func TestReadFrame_TimesOutWhenSilent(t *testing.T) {
 		t.Fatalf("ReadFrame timed out too early: %v", elapsed)
 	}
 }
+
+type fakeReadWriter struct {
+	fakeFrameReader
+	written []byte
+}
+
+func (f *fakeReadWriter) Write(p []byte) (int, error) {
+	f.written = append(f.written, p...)
+	return len(p), nil
+}
+
+func TestProbeTCU_SuccessWithLeadingNoise(t *testing.T) {
+	rw := &fakeReadWriter{
+		fakeFrameReader: fakeFrameReader{
+			buf: []byte("BOOT v1.0\r\nTCU_OK\r\n"),
+		},
+	}
+	if err := ProbeTCU(rw, 150*time.Millisecond); err != nil {
+		t.Fatalf("ProbeTCU unexpected error: %v", err)
+	}
+	if string(rw.written) != HandshakeCmd {
+		t.Fatalf("wrote %q, want %q", string(rw.written), HandshakeCmd)
+	}
+}
+
+func TestProbeTCU_TimesOutWhenSilent(t *testing.T) {
+	rw := &fakeReadWriter{}
+	err := ProbeTCU(rw, 50*time.Millisecond)
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("ProbeTCU(silent) err = %v, want %v", err, ErrTimeout)
+	}
+}

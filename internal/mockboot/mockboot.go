@@ -1,6 +1,7 @@
 package mockboot
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -22,6 +23,7 @@ type Faults struct {
 }
 
 // Board simulates the SMBD PCB base bootloader over an in-memory serial link.
+// It supports both the TCU\n -> TCU_OK text handshake and the framed binary transfer protocol.
 type Board struct {
 	mu       sync.Mutex
 	portName string
@@ -115,6 +117,8 @@ func (b *Board) Open(portName string, _ int) (serialport.Port, error) {
 
 func (b *Board) serve(conn *memPort, stopCh chan struct{}) {
 	defer conn.Close()
+	var single [1]byte
+
 	for {
 		select {
 		case <-stopCh:
@@ -122,22 +126,113 @@ func (b *Board) serve(conn *memPort, stopCh chan struct{}) {
 		default:
 		}
 
-		frame, err := protocol.ReadFrame(conn, 50*time.Millisecond)
-		if errors.Is(err, protocol.ErrTimeout) {
-			continue
-		}
-		if errors.Is(err, protocol.ErrBadCRC) || errors.Is(err, protocol.ErrPayloadTooLarge) {
-			_ = sendReply(conn, protocol.CmdNack)
-			continue
-		}
+		_ = conn.SetReadTimeout(50 * time.Millisecond)
+		n, err := conn.Read(single[:])
 		if err != nil {
 			return
 		}
+		if n == 0 {
+			continue
+		}
 
-		if !b.handleFrame(conn, frame) {
-			return
+		switch single[0] {
+		case 'T':
+			if !b.handleTCUHandshake(conn) {
+				return
+			}
+		case protocol.Sync0:
+			if !b.readAndHandleBinaryFrame(conn) {
+				return
+			}
 		}
 	}
+}
+
+func (b *Board) handleTCUHandshake(conn *memPort) bool {
+	// Expect "CU\n" (or "CU\r\n") after leading 'T'.
+	deadline := time.Now().Add(150 * time.Millisecond)
+	var rest [2]byte
+	if err := readAllWithDeadline(conn, rest[:], deadline); err != nil {
+		return errors.Is(err, protocol.ErrTimeout)
+	}
+	if rest[0] != 'C' || rest[1] != 'U' {
+		return true
+	}
+
+	// Consume trailing \r / \n if present.
+	var nl [1]byte
+	if err := readAllWithDeadline(conn, nl[:], deadline); err == nil && nl[0] == '\r' {
+		_ = readAllWithDeadline(conn, nl[:], deadline)
+	}
+
+	b.mu.Lock()
+	plugged := b.plugged
+	ignore := b.faults.IgnorePings
+	b.mu.Unlock()
+	if !plugged {
+		return false
+	}
+	if ignore {
+		return true
+	}
+	_, _ = conn.Write([]byte(protocol.HandshakeAck + "\n"))
+	return true
+}
+
+func (b *Board) readAndHandleBinaryFrame(conn *memPort) bool {
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var sync1 [1]byte
+	if err := readAllWithDeadline(conn, sync1[:], deadline); err != nil {
+		return errors.Is(err, protocol.ErrTimeout)
+	}
+	if sync1[0] != protocol.Sync1 {
+		return true
+	}
+
+	var hdr [3]byte
+	if err := readAllWithDeadline(conn, hdr[:], deadline); err != nil {
+		return errors.Is(err, protocol.ErrTimeout)
+	}
+	cmd := hdr[0]
+	payloadLen := int(binary.LittleEndian.Uint16(hdr[1:3]))
+	if payloadLen > protocol.MaxPayloadSize {
+		_ = sendReply(conn, protocol.CmdNack)
+		return true
+	}
+
+	body := make([]byte, 3+payloadLen+2)
+	copy(body[0:3], hdr[:])
+	if err := readAllWithDeadline(conn, body[3:], deadline); err != nil {
+		return errors.Is(err, protocol.ErrTimeout)
+	}
+
+	wantCRC := binary.LittleEndian.Uint16(body[3+payloadLen:])
+	if protocol.CRC16(body[:3+payloadLen]) != wantCRC {
+		_ = sendReply(conn, protocol.CmdNack)
+		return true
+	}
+
+	var payload []byte
+	if payloadLen > 0 {
+		payload = body[3 : 3+payloadLen]
+	}
+	return b.handleFrame(conn, protocol.Frame{Cmd: cmd, Payload: payload})
+}
+
+func readAllWithDeadline(conn *memPort, dst []byte, deadline time.Time) error {
+	for offset := 0; offset < len(dst); {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return protocol.ErrTimeout
+		}
+		_ = conn.SetReadTimeout(rem)
+		n, err := conn.Read(dst[offset:])
+		offset += n
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *Board) handleFrame(conn *memPort, frame protocol.Frame) bool {
@@ -160,7 +255,7 @@ func (b *Board) handleFrame(conn *memPort, frame protocol.Frame) bool {
 
 	case protocol.CmdStart:
 		size, crcSum, err := protocol.DecodeStartPayload(frame.Payload)
-		if err != nil {
+		if err != nil || size == 0 || size > protocol.MaxFirmwareSize {
 			_ = sendReply(conn, protocol.CmdNack)
 			return true
 		}
