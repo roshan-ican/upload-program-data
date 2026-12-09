@@ -35,6 +35,7 @@ type Board struct {
 	flashBuf      []byte
 	expectedSeq   uint16
 	flashedImages [][]byte
+	tcuCount      int
 
 	activePort *memPort
 	stopCh     chan struct{}
@@ -72,6 +73,12 @@ func (b *Board) FlashedImages() [][]byte {
 		out[i] = cp
 	}
 	return out
+}
+
+func (b *Board) TCUCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.tcuCount
 }
 
 func (b *Board) ListUSBPorts() ([]serialport.PortInfo, error) {
@@ -168,6 +175,7 @@ func (b *Board) handleTCUHandshake(conn *memPort) bool {
 	b.mu.Lock()
 	plugged := b.plugged
 	ignore := b.faults.IgnorePings
+	b.tcuCount++
 	b.mu.Unlock()
 	if !plugged {
 		return false

@@ -24,8 +24,8 @@ type settingsReq struct {
 }
 
 // Manager is the single-owner state machine for the USB-serial lifecycle:
-// Disconnected (1s USB-COM scan + TCU\n -> TCU_OK) -> Connected (heartbeat/disconnect detection)
-// -> Uploading (stop-and-wait transfer) -> Done / Error.
+// Disconnected (1s USB-COM scan + one-shot TCU\n -> TCU_OK) -> Connected (waits quietly for upload,
+// detecting USB unplug via port enumeration) -> Uploading (stop-and-wait transfer) -> Done / Error.
 type Manager struct {
 	opener serialport.Opener
 	hooks  Hooks
@@ -223,9 +223,9 @@ func (m *Manager) checkHeartbeat() {
 	if m.activePort == nil {
 		return
 	}
-	if err := m.probePortTCU(m.activePort); err != nil {
+	if !m.isPortStillPresent(m.activePortName) {
 		lostPort := m.activePortName
-		m.logf("warn", "Lost connection on %s (%v) — closing port", lostPort, err)
+		m.logf("warn", "USB board unplugged from %s — closing port", lostPort)
 		m.closeActivePort()
 		m.setStatus(Status{
 			State:    StateDisconnected,
@@ -233,6 +233,20 @@ func (m *Manager) checkHeartbeat() {
 			Message:  "SMBD PCB disconnected — waiting for USB...",
 		})
 	}
+}
+
+func (m *Manager) isPortStillPresent(portName string) bool {
+	ports, err := m.opener.ListUSBPorts()
+	if err != nil {
+		return true
+	}
+	want := serialport.DisplayName(portName)
+	for _, p := range ports {
+		if serialport.DisplayName(p.Name) == want {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) handleFlash(req flashReq) {
@@ -286,9 +300,9 @@ func (m *Manager) handleFlash(req flashReq) {
 
 	if err != nil {
 		m.logf("error", "Flash failed: %v", err)
-		// If the failure was not a protocol timeout/CRC/NACK, close the broken handle immediately.
+		// If the failure was an I/O disconnect error, close the broken handle immediately.
 		if !errors.Is(err, protocol.ErrTimeout) && !errors.Is(err, protocol.ErrBadCRC) {
-			if hbErr := m.probePortTCU(m.activePort); hbErr != nil {
+			if !m.isPortStillPresent(m.activePortName) {
 				m.closeActivePort()
 			}
 		}

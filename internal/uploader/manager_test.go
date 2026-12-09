@@ -57,9 +57,31 @@ func TestManager_AutoConnectFlashAndUnplug(t *testing.T) {
 		t.Fatalf("flashed image mismatch")
 	}
 
-	// 3. Unplug board -> heartbeat fails -> Disconnected cleanly
+	// 3. Unplug board -> USB enumeration detects unplug -> Disconnected cleanly
 	board.SetPlugged(false)
 	waitForState(t, mgr, StateDisconnected, 1*time.Second)
+}
+
+func TestManager_SendsTCUOnlyOnceWhileConnected(t *testing.T) {
+	board := mockboot.NewBoard("MOCK-COM16", mockboot.Faults{})
+	mgr := NewManager(board, Hooks{})
+	mgr.scanInterval = 25 * time.Millisecond
+	mgr.heartbeatInterval = 25 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mgr.Start(ctx)
+	defer mgr.Stop()
+
+	waitForState(t, mgr, StateConnected, 1*time.Second)
+
+	// Wait across several heartbeat ticks and ensure TCU\n is NOT spammed again.
+	time.Sleep(150 * time.Millisecond)
+
+	if got := board.TCUCount(); got != 1 {
+		t.Fatalf("TCU handshake sent %d times while connected, want exactly 1", got)
+	}
 }
 
 func TestValidateFirmwareBytes_Enforces12MBMax(t *testing.T) {
